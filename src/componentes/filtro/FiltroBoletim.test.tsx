@@ -164,12 +164,11 @@ describe("FiltroBoletim", () => {
       target: { value: "2" },
     });
     expect(setModoEdicao).toHaveBeenCalledWith(true);
-
-    fireEvent.click(document.querySelector("#SGP_CHECKBOX_EXIBIR_HISTORICO")!);
     expect(setFiltrou).toHaveBeenCalledWith(false);
+    expect(screen.queryByText("Exibir histórico?")).toBeNull();
   });
 
-  it("permite selecionar todos os agrupamentos de turma", async () => {
+  it("permite selecionar todas as turmas no ano letivo atual", async () => {
     vi.mocked(listarTurmas).mockResolvedValue([
       { nome: "1A", codigo: "3", nomeFiltro: "1A" },
       { nome: "1B", codigo: "4", nomeFiltro: "1B" },
@@ -187,10 +186,40 @@ describe("FiltroBoletim", () => {
     );
 
     await waitFor(() =>
-      expect((screen.getByLabelText("Turma") as HTMLSelectElement).disabled).toBe(
-        false,
-      ),
+      expect(screen.getByRole("option", { name: "1A" })).toBeTruthy(),
+      { timeout: 5000 },
     );
+    expect(screen.getByRole("option", { name: "Todas" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "1B" })).toBeTruthy();
+  });
+
+  it("permite selecionar todas as turmas em ano letivo anterior", async () => {
+    vi.mocked(listarAnosLetivos).mockResolvedValue([
+      { desc: "2025", valor: "2025" },
+    ]);
+    vi.mocked(listarTurmas).mockResolvedValue([
+      { nome: "1A", codigo: "3", nomeFiltro: "1A" },
+      { nome: "1B", codigo: "4", nomeFiltro: "1B" },
+    ]);
+
+    render(
+      <FiltroBoletim
+        onFiltrar={vi.fn()}
+        filtrou={false}
+        setFiltrou={vi.fn()}
+        setModoEdicao={vi.fn()}
+        cancelou={false}
+        setCancelou={vi.fn()}
+      />,
+    );
+
+    const opcaoTodas = await screen.findByRole(
+      "option",
+      { name: "Todas" },
+      { timeout: 5000 },
+    );
+    expect(opcaoTodas).toBeTruthy();
+
     fireEvent.change(screen.getByLabelText("Turma"), {
       target: { value: "-99" },
     });

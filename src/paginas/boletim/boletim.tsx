@@ -1,4 +1,3 @@
-import { Alert } from "antd";
 import {
   faArrowLeft,
   faQuestionCircle,
@@ -8,33 +7,42 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
 import { AntdAppProvider } from "../../core/config/antd-app-provider";
-import { confirmar } from "../../core/config/alertas";
-import { Modalidade, OPCAO_SELECIONAR_ALUNOS } from "../../core/constantes";
+import { confirmar, erro, sucesso } from "../../core/config/alertas";
+import {
+  Modalidade,
+  OPCAO_SELECIONAR_ALUNOS,
+  usaBoletimTempoReal,
+} from "../../core/constantes";
 import { definirTokenSgp } from "../../core/servico/apiSgp";
-import { definirUrlApiSgp } from "../../config";
+import { definirUrlApiBoletim, definirUrlApiSgp } from "../../config";
 import ListaAlunos from "../../componentes/alunos/ListaAlunos";
 import GerandoBoletins from "../../componentes/geracao/GerandoBoletins";
 import VisualizacaoBoletim from "../../componentes/geracao/VisualizacaoBoletim";
 import FiltroBoletim, {
   type ValoresFiltro,
 } from "../../componentes/filtro/FiltroBoletim";
-import { type DadosFiltroBoletim } from "../../services/boletimService";
 import {
-  criarBoletimPdfMock,
+  buscarContextoImpressaoBoletim,
+  imprimirBoletim,
+  type DadosFiltroBoletim,
+} from "../../services/boletimService";
+import {
   nomeArquivoBoletim,
   type ResumoBoletim,
 } from "../../mocks/boletimPdf";
 import type { RootState } from "../../types/redux";
+import type { MensagemWorkerSaida } from "../../types/boletimImpressao";
 import "./boletim.css";
 
 type EtapaBoletim = "filtros" | "gerando" | "visualizacao";
+type FaseGeracao = "buscando-dados" | "gerando-pdf";
 
 const resumoVazio: ResumoBoletim = {
-  exibirHistorico: "Não",
   anoLetivo: "",
   dre: "",
   ue: "",
   modalidade: "",
+  semestre: "",
   turma: "",
   estudantes: "",
   boletinsPorPagina: "",
@@ -56,23 +64,18 @@ const estadoInicial: DadosFiltroBoletim = {
 
 interface BoletimProps {
   apiUrl?: string;
+  boletimApiUrl?: string;
 }
 
-const criarArquivoPdf = async (resumo: ResumoBoletim) => {
-  const bytes = await criarBoletimPdfMock(resumo);
-  return new File(
-    [Uint8Array.from(bytes)],
-    nomeArquivoBoletim(resumo.anoLetivo),
-    { type: "application/pdf" },
-  );
-};
+const MENSAGEM_FILA =
+  "Solicitação de geração do relatório gerada com sucesso. Em breve você receberá uma notificação com o resultado.";
 
-const atualizarUrlPdf = (arquivo: File) => (urlAtual: string) => {
+const substituirUrlPdf = (arquivo: Blob) => (urlAtual: string) => {
   if (urlAtual) URL.revokeObjectURL(urlAtual);
   return URL.createObjectURL(arquivo);
 };
 
-const Boletim = ({ apiUrl }: BoletimProps) => {
+const Boletim = ({ apiUrl, boletimApiUrl }: BoletimProps) => {
   const navigate = useNavigate();
   const usuario = useSelector((state: RootState) => state.usuario);
   const rotaAtiva = useSelector(
@@ -89,10 +92,14 @@ const Boletim = ({ apiUrl }: BoletimProps) => {
   const [resumo, setResumo] = useState<ResumoBoletim>(resumoVazio);
   const [resumoExibido, setResumoExibido] = useState<ResumoBoletim>(resumoVazio);
   const [etapa, setEtapa] = useState<EtapaBoletim>("filtros");
+  const [faseGeracao, setFaseGeracao] = useState<FaseGeracao>("buscando-dados");
   const [progresso, setProgresso] = useState(0);
   const [pdfUrl, setPdfUrl] = useState("");
+  const [nomeArquivo, setNomeArquivo] = useState("");
+  const [dataConsolidacao, setDataConsolidacao] = useState("");
 
   if (apiUrl) definirUrlApiSgp(apiUrl);
+  if (boletimApiUrl) definirUrlApiBoletim(boletimApiUrl);
   definirTokenSgp(usuario?.token);
 
   const selecionarAlunos = Boolean(
@@ -134,11 +141,11 @@ const Boletim = ({ apiUrl }: BoletimProps) => {
       consideraInativo: valoresFiltro.imprimirEstudantesInativos,
     });
     setResumo({
-      exibirHistorico: valoresFiltro.consideraHistorico ? "Sim" : "Não",
       anoLetivo: valoresFiltro.anoLetivo || "",
       dre: valoresFiltro.dreNome || "",
       ue: valoresFiltro.ueNome || "",
       modalidade: valoresFiltro.modalidadeNome || "",
+      semestre: String(valoresFiltro.semestre || ""),
       turma: valoresFiltro.turmaNome || "",
       estudantes:
         valoresFiltro.opcaoEstudanteId === OPCAO_SELECIONAR_ALUNOS
@@ -154,9 +161,16 @@ const Boletim = ({ apiUrl }: BoletimProps) => {
 
   const voltarParaFiltros = useCallback(() => {
     setEtapa("filtros");
+    setFaseGeracao("buscando-dados");
     setProgresso(0);
     setClicouBotaoGerar(false);
+    setDataConsolidacao("");
   }, []);
+
+  const onClickVoltar = () => {
+    if (etapa === "filtros") navigate("/");
+    else voltarParaFiltros();
+  };
 
   const onClickCancelar = async () => {
     if (etapa === "gerando") {
@@ -174,13 +188,30 @@ const Boletim = ({ apiUrl }: BoletimProps) => {
     }
   };
 
-  const onClickGerar = () => {
+  const onClickGerar = async () => {
     const estudantes =
       filtro.opcaoEstudanteId === OPCAO_SELECIONAR_ALUNOS
         ? `${itensSelecionados.length} selecionado(s)`
         : resumo.estudantes || "Todos";
-    setResumoExibido({ ...resumo, estudantes });
+    const resumoAtual = { ...resumo, estudantes };
+    setResumoExibido(resumoAtual);
     setClicouBotaoGerar(true);
+
+    if (!usaBoletimTempoReal(filtro.anoLetivo)) {
+      const resultado = await imprimirBoletim({
+        ...filtro,
+        alunosCodigo: itensSelecionados,
+      });
+      if ("erro" in resultado && resultado.erro) {
+        erro("Não foi possível solicitar a impressão do Boletim");
+        return;
+      }
+      sucesso(MENSAGEM_FILA);
+      return;
+    }
+
+    setNomeArquivo(nomeArquivoBoletim(resumoAtual.anoLetivo));
+    setFaseGeracao("buscando-dados");
     setProgresso(0);
     setEtapa("gerando");
   };
@@ -189,7 +220,7 @@ const Boletim = ({ apiUrl }: BoletimProps) => {
     if (!pdfUrl) return;
     const link = document.createElement("a");
     link.href = pdfUrl;
-    link.download = nomeArquivoBoletim(resumoExibido.anoLetivo);
+    link.download = nomeArquivo || nomeArquivoBoletim(resumoExibido.anoLetivo);
     link.click();
   };
 
@@ -197,39 +228,75 @@ const Boletim = ({ apiUrl }: BoletimProps) => {
     if (etapa !== "gerando") return;
 
     let ativo = true;
-    const inicio = Date.now();
-    const duracao = 2200;
-    let quadro = 0;
+    const controle = new AbortController();
+    let worker: Worker | undefined;
 
     const concluirGeracao = async () => {
-      try {
-        const arquivo = await criarArquivoPdf(resumoExibido);
-        if (!ativo) return;
-        setPdfUrl(atualizarUrlPdf(arquivo));
-        setEtapa("visualizacao");
-      } catch {
-        if (ativo) setEtapa("filtros");
-      }
-    };
+      const resultado = await buscarContextoImpressaoBoletim(
+        filtro,
+        itensSelecionados,
+        controle.signal,
+      );
+      if (!ativo || resultado.cancelado) return;
 
-    const animar = () => {
-      const percentual = Math.min(100, ((Date.now() - inicio) / duracao) * 100);
-      if (!ativo) return;
-      setProgresso(percentual);
-      if (percentual < 100) {
-        quadro = requestAnimationFrame(animar);
+      if (resultado.erro || !resultado.contexto) {
+        erro(resultado.mensagem || "Não foi possível gerar o boletim.");
+        setClicouBotaoGerar(false);
+        setProgresso(0);
+        setEtapa("filtros");
         return;
       }
 
-      void concluirGeracao();
+      setFaseGeracao("gerando-pdf");
+      setProgresso(0);
+      setDataConsolidacao(
+        resultado.contexto.dados_atualizados_em?.replace(" ", " - ") || "",
+      );
+      const { default: BoletimPdfWorker } = await import(
+        "../../workers/boletimPdf.worker?worker&inline"
+      );
+      if (!ativo) return;
+      const workerAtual = new BoletimPdfWorker();
+      worker = workerAtual;
+      workerAtual.onmessage = (evento: MessageEvent<MensagemWorkerSaida>) => {
+        if (!ativo) return;
+        if (evento.data.tipo === "progresso") {
+          setProgresso(evento.data.valor);
+          return;
+        }
+        if (evento.data.tipo === "erro") {
+          erro(evento.data.mensagem);
+          setClicouBotaoGerar(false);
+          setProgresso(0);
+          setEtapa("filtros");
+          return;
+        }
+        const arquivo = new Blob([evento.data.arquivo], {
+          type: "application/pdf",
+        });
+        setPdfUrl(substituirUrlPdf(arquivo));
+        setProgresso(100);
+        setEtapa("visualizacao");
+        workerAtual.terminate();
+      };
+      workerAtual.onerror = () => {
+        if (!ativo) return;
+        erro("Não foi possível gerar o boletim.");
+        setClicouBotaoGerar(false);
+        setProgresso(0);
+        setEtapa("filtros");
+      };
+      workerAtual.postMessage({ tipo: "gerar", contexto: resultado.contexto });
     };
 
-    quadro = requestAnimationFrame(animar);
+    void concluirGeracao();
+
     return () => {
       ativo = false;
-      cancelAnimationFrame(quadro);
+      controle.abort();
+      worker?.terminate();
     };
-  }, [etapa, resumoExibido]);
+  }, [etapa, filtro, itensSelecionados]);
 
   useEffect(() => {
     const temSemestreOuNaoEja =
@@ -256,12 +323,13 @@ const Boletim = ({ apiUrl }: BoletimProps) => {
     <AntdAppProvider>
       <div className="boletim-pagina">
         {Number(filtro.modalidade) === Modalidade.INFANTIL && (
-          <Alert
-            className="alerta-infantil"
-            type="warning"
-            showIcon
-            message="Esta interface não está disponível para turmas da educação infantil"
-          />
+          <div
+            id="alerta-modalidade-infantil"
+            className="alert alert-warning alert-dismissible fade show text-center alerta-modalidade-infantil"
+            role="alert"
+          >
+            <b>Esta interface não está disponível para turmas da educação infantil</b>
+          </div>
         )}
 
         <header className="boletim-cabecalho">
@@ -284,17 +352,24 @@ const Boletim = ({ apiUrl }: BoletimProps) => {
               id="SGP_BUTTON_VOLTAR"
               className="btn-acao btn-azul"
               title="Voltar"
-              onClick={() => {
-                if (etapa === "filtros") navigate("/");
-                else voltarParaFiltros();
-              }}
+              onClick={onClickVoltar}
             >
               <FontAwesomeIcon icon={faArrowLeft} className="" />
             </button>
             {etapa === "visualizacao" ? (
-              <button type="button" className="btn-acao btn-roxo" onClick={baixarPdf}>
-                Baixar PDF
-              </button>
+              <>
+                <button
+                  type="button"
+                  id="SGP_BUTTON_ALTERAR_FILTROS"
+                  className="btn-acao btn-roxo"
+                  onClick={onClickVoltar}
+                >
+                  Alterar Filtros
+                </button>
+                <button type="button" className="btn-acao btn-roxo" onClick={baixarPdf}>
+                  Baixar PDF
+                </button>
+              </>
             ) : (
               <>
                 <button
@@ -338,12 +413,15 @@ const Boletim = ({ apiUrl }: BoletimProps) => {
           </section>
         </div>
 
-        {etapa === "gerando" && <GerandoBoletins progresso={progresso} />}
+        {etapa === "gerando" && (
+          <GerandoBoletins fase={faseGeracao} progresso={progresso} />
+        )}
         {etapa === "visualizacao" && pdfUrl && (
           <VisualizacaoBoletim
             resumo={resumoExibido}
             pdfUrl={pdfUrl}
-            nomeArquivo={nomeArquivoBoletim(resumoExibido.anoLetivo)}
+            nomeArquivo={nomeArquivo || nomeArquivoBoletim(resumoExibido.anoLetivo)}
+            dataConsolidacao={dataConsolidacao}
           />
         )}
       </div>
